@@ -96,6 +96,9 @@ class FaultReplaySummary:
     large_offset_variance_error: float
     extreme_scale_finite: bool
     spike_quarantined_and_tail_preserved: bool
+    unmeasured_gust_never_released: bool
+    held_canopy_not_ranked_first: bool
+    retracted_receipt_not_replayed: bool
     rule_switch_cleared_buffer: bool
     optimistic_lock_rejected_stale: bool
     shard_retraction_restored_checkpoint: bool
@@ -108,6 +111,9 @@ class FaultReplaySummary:
             "large_offset_variance_error": self.large_offset_variance_error,
             "extreme_scale_finite": self.extreme_scale_finite,
             "spike_quarantined_and_tail_preserved": self.spike_quarantined_and_tail_preserved,
+            "unmeasured_gust_never_released": self.unmeasured_gust_never_released,
+            "held_canopy_not_ranked_first": self.held_canopy_not_ranked_first,
+            "retracted_receipt_not_replayed": self.retracted_receipt_not_replayed,
             "rule_switch_cleared_buffer": self.rule_switch_cleared_buffer,
             "optimistic_lock_rejected_stale": self.optimistic_lock_rejected_stale,
             "shard_retraction_restored_checkpoint": self.shard_retraction_restored_checkpoint,

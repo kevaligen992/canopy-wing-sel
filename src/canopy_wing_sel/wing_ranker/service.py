@@ -220,13 +220,20 @@ class CanopyRankerEngine:
                 continue
             dec = decision_by_key[vec.canonical_key]
             sku = vec.canopy_sku
-            eff_w = Fraction(dec.effective_weight)
-            s_score = self.score_single_vector(vec, dec, agg_gust_mean=agg_gust_mean)
             prev = sku_status.get(sku)
             if prev is None or CLEARANCE_SEVERITY[dec.clearance] < CLEARANCE_SEVERITY[prev]:
                 sku_status[sku] = dec.clearance
             if dec.tail_protected:
                 sku_tails[sku] = sku_tails.get(sku, 0) + 1
+            # A HOLD_WIND verdict refuses the release, so it must contribute no
+            # suitability evidence: a canopy flown mostly on grounded sorties
+            # cannot ride those refused sorties to the top of the shortlist.
+            if dec.clearance == CLEARANCE_HOLD_WIND:
+                sku_score.setdefault(sku, Fraction(0))
+                sku_wt.setdefault(sku, Fraction(0))
+                continue
+            eff_w = Fraction(dec.effective_weight)
+            s_score = self.score_single_vector(vec, dec, agg_gust_mean=agg_gust_mean)
             if eff_w > 0:
                 sku_score[sku] = sku_score.get(sku, Fraction(0)) + (eff_w * s_score)
                 sku_wt[sku] = sku_wt.get(sku, Fraction(0)) + eff_w

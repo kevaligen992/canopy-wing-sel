@@ -14,9 +14,9 @@ from canopy_wing_sel.chute_fold.service import (
 from canopy_wing_sel.dropzone_feed.contracts import CanopySortieRecord, DropzoneWindowSpec
 from canopy_wing_sel.dropzone_feed.service import ingest_dropzone_batch, partition_by_airspace_shard
 from canopy_wing_sel.gust_fence.contracts import (
-    CLEARANCE_PRESERVED_TAIL, CLEARANCE_QUARANTINED, GustEnvelopePolicy,
+    CLEARANCE_HOLD_WIND, CLEARANCE_PRESERVED_TAIL, CLEARANCE_QUARANTINED, GustEnvelopePolicy,
 )
-from canopy_wing_sel.gust_fence.service import evaluate_batch_fence
+from canopy_wing_sel.gust_fence.service import evaluate_batch_fence, evaluate_vector_fence
 from canopy_wing_sel.rigging_store.contracts import OptimisticLockConflict
 from canopy_wing_sel.rigging_store.service import RiggingLedgerStore
 from canopy_wing_sel.wind_rescale.service import fit_wind_profile, rescale_slot_batch
@@ -196,6 +196,40 @@ def run_full_fault_replay() -> FaultReplaySummary:
     audit = ranker.switch_rule_generation("dz-safety-2026-r2")
     rule_reset_ok = audit.discarded_pending_samples > 0 and ranker.snapshot().pending_accum_samples == 0
 
+    no_gust_records = [CanopySortieRecord(
+        "SORTIE-NO-GUST", "DZ-COAST", "SHARD-C2", 1, BASE_WINDOW_START + 30, "SAB-150",
+        "LICENSE_B", 210, 196.0, 150.0, 2.48, 7.0, -999.0, 5.0,
+    )]
+    no_gust_plan = ingest_dropzone_batch(no_gust_records, win, microbatch_size=1)
+    no_gust_vec = rescale_slot_batch(
+        no_gust_plan.slots, fit_wind_profile(no_gust_plan.slots, "nogust-r1"), expected_rev="nogust-r1",
+    )
+    no_gust_ok = (
+        no_gust_vec[0].valid_mask[1] is False
+        and evaluate_vector_fence(no_gust_vec[0], pol).clearance == CLEARANCE_HOLD_WIND
+    )
+
+    held_records = [
+        CanopySortieRecord(
+            f"HELD-{i}", "DZ-COAST", "SHARD-C2", i, BASE_WINDOW_START + 40 + i, "NAV-260",
+            "STUDENT", 12, 190.0, 260.0, 2.05, 10.0, 17.0 + i, 4.0,
+        )
+        for i in range(4)
+    ] + [
+        CanopySortieRecord(
+            "HELD-CLEAN", "DZ-COAST", "SHARD-C2", 9, BASE_WINDOW_START + 60, "KAT-120",
+            "LICENSE_D", 480, 206.0, 120.0, 2.66, 8.0, 11.0, 5.0,
+        )
+    ]
+    held_plan = ingest_dropzone_batch(held_records, win, microbatch_size=2)
+    held_vecs = rescale_slot_batch(held_plan.slots, fit_wind_profile(held_plan.slots, "held-r1"), expected_rev="held-r1")
+    held_decisions, held_weights, _ = evaluate_batch_fence(held_vecs, pol)
+    held_ranked = CanopyRankerEngine(rule_gen="dz-safety-2026-r1").rank_candidates(
+        held_vecs, held_decisions,
+        aggregate=fold_microbatch_sequence([[v] for v in held_vecs], sample_weights=held_weights),
+    )
+    held_ok = any(d.clearance == CLEARANCE_HOLD_WIND for d in held_decisions) and held_ranked[0].canopy_sku == "KAT-120"
+
     store = RiggingLedgerStore(":memory:")
     try:
         stale_rejected = False
@@ -208,8 +242,15 @@ def run_full_fault_replay() -> FaultReplaySummary:
         store.commit_batch_receipt("replay-b1", "digest-1", pre.rule_gen, {"ok": True}, ["SHARD-LATE"], pre.checkpoint_id, post.checkpoint_id)
         retract = store.retract_airspace_shard("SHARD-LATE", reason="mast_calibration_drift")
         retract_ok = retract.restored_from_checkpoint_id == pre.checkpoint_id and store.get_latest_checkpoint().weights == pre.weights
+        receipt_ok = store.lookup_receipt("replay-b1") is None and store.get_overview().total_receipts == 1
     finally:
         store.close()
 
-    all_ok = all((parity.passed, reconcile.reconciled, offset_err <= 1e-12, extreme_finite, spike_tail_ok, rule_reset_ok, stale_rejected, retract_ok))
-    return FaultReplaySummary(parity, reconcile, offset_err, extreme_finite, spike_tail_ok, rule_reset_ok, stale_rejected, retract_ok, all_ok)
+    all_ok = all((
+        parity.passed, reconcile.reconciled, offset_err <= 1e-12, extreme_finite, spike_tail_ok,
+        no_gust_ok, held_ok, receipt_ok, rule_reset_ok, stale_rejected, retract_ok,
+    ))
+    return FaultReplaySummary(
+        parity, reconcile, offset_err, extreme_finite, spike_tail_ok,
+        no_gust_ok, held_ok, receipt_ok, rule_reset_ok, stale_rejected, retract_ok, all_ok,
+    )

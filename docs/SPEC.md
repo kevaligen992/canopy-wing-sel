@@ -36,11 +36,11 @@
 | `CLEARED` | 处于风场与翼载安全包线内 | `1.0` |
 | `PRESERVED_TAIL` | 资深高翼载竞速小伞合法长尾工况 | `1.0` |
 | `DOWNWEIGHTED` | 轻中度阵风脉动异常，降权参与聚合 | `(0.05, 0.75]` |
-| `HOLD_WIND` | 超出对应跳伞员等级放行阵风上限 | `0.1`（放行拒绝） |
+| `HOLD_WIND` | 超出对应跳伞员等级放行阵风上限，或阵风通道缺失/哨兵值不可验证 | `0.1`（放行拒绝，且不参与可选伞型评分） |
 | `QUARANTINED` | 测风仪尖峰或故障，隔离出聚合与训练 | `0.0` |
 
 ### 1.5 精排输出 (`RankedCanopyCandidate`)
-包含 `rank`（1 起连续序号）、`canopy_sku`、`score`、`wing_loading_psf`、`clearance_status`、`rule_gen`、`weight_applied` 与 `rationale`。同分按 `canopy_sku` 字典序确定性破平。
+包含 `rank`（1 起连续序号）、`canopy_sku`、`score`、`wing_loading_psf`、`clearance_status`、`rule_gen`、`weight_applied` 与 `rationale`。同分按 `canopy_sku` 字典序确定性破平。`HOLD_WIND` 架次不提供任何评分证据；某伞型若仅有 `HOLD_WIND` 架次，则其得分为隔离基准分并排在所有已放行伞型之后。
 
 ## 2. HTTP JSON 接口契约
 
@@ -77,10 +77,13 @@
 返回当前安全规则列表、激活权重检查点、已提交批次数量及活跃/已撤回空域分片账本。
 
 ### `POST /dropzone/shards/retract`
-请求体：`{"shard_id": "SHARD-COAST-02", "reason": "late_anemometer_recalibration"}`。返回撤回状态、恢复后的检查点版本与是否幂等重入。
+请求体：`{"shard_id": "SHARD-COAST-02", "reason": "late_anemometer_recalibration"}`。返回撤回状态、恢复后的检查点版本与是否幂等重入。撤回后，曾接纳该分片的批次回执不再可服务：相同 `batch_id` 重提会重新评估而非命中旧回执，旧结论不得再用于选配。
 
 ### `POST /dropzone/rules`
 请求体：`{"rule_gen": "dz-safety-2026-r2", "expected_version": 1, "student_max_gust_kt": 12.0, "licensed_max_gust_kt": 22.0, "pro_swoop_max_gust_kt": 26.0}`。若 `expected_version` 与库内当前锁版本不一致，返回 `409 Conflict`。
+
+### `POST /dropzone/canopies/rank` 的规则代次隔离
+`rule_gen` 为可选字段。缺省使用库内当前生效规则；显式指定时必须与当前生效规则一致，否则返回 `409 Conflict`，不得以旧代次评估却按新代次落账。榜单与放行回执在同一临界区内产出于同一版生效规则。
 
 ## 3. CLI 子命令契约
 

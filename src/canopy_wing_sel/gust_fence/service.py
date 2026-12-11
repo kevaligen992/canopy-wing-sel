@@ -67,6 +67,11 @@ def evaluate_vector_fence(vector: ScaledWindVector, policy: GustEnvelopePolicy) 
     if vector.sensor_fault:
         return _make_decision(vector, CLEARANCE_QUARANTINED, 0.0, False, True, "anemometer_sensor_fault")
 
+    # An unobserved gust is not a calm gust: without a gust reading the release
+    # envelope is unverifiable, so the sortie can never receive clearance.
+    if not vector.valid_mask[1]:
+        return _make_decision(vector, CLEARANCE_HOLD_WIND, 0.1, False, False, "gust_not_measured")
+
     gust_kt = vector.raw_features[1] if vector.valid_mask[1] else 0.0
     shear_kt = vector.raw_features[2] if vector.valid_mask[2] else 0.0
     surface_kt = vector.surface_wind_kt if math.isfinite(vector.surface_wind_kt) else 0.0
@@ -83,7 +88,7 @@ def evaluate_vector_fence(vector: ScaledWindVector, policy: GustEnvelopePolicy) 
         return _make_decision(vector, CLEARANCE_PRESERVED_TAIL, 1.0, True, False, "pro_swoop_high_wl_tail_preserved")
 
     tier_limit = policy.max_gust_for_tier(vector.jumper_tier)
-    if vector.valid_mask[1] and gust_kt > tier_limit:
+    if gust_kt > tier_limit:
         return _make_decision(
             vector, CLEARANCE_HOLD_WIND, 0.1, False, False, f"gust_above_{vector.jumper_tier.lower()}_ceiling"
         )

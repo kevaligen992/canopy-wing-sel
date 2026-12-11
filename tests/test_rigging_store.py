@@ -175,5 +175,36 @@ class TestRiggingStore(unittest.TestCase):
             store.close()
 
 
+    def test_retraction_invalidates_prior_batch_receipt(self) -> None:
+        store = RiggingLedgerStore(":memory:")
+        try:
+            c1 = store.get_latest_checkpoint()
+            c2 = store.save_checkpoint(
+                rule_gen=c1.rule_gen, weights=(0.7, -0.2, -0.2, 0.3), bias=0.7,
+                step_count=1, expected_version=c1.lock_version, source_tag="late-shard",
+            )
+            kwargs = dict(
+                batch_id="batch-overturned", payload_digest="dig-1", rule_gen=c1.rule_gen,
+                response_payload={"verdict": "cleared"}, shard_ids=["SHARD-LATE-WIND"],
+                pre_checkpoint_id=c1.checkpoint_id, post_checkpoint_id=c2.checkpoint_id,
+            )
+            store.commit_batch_receipt(**kwargs)
+            self.assertIsNotNone(store.lookup_receipt("batch-overturned"))
+
+            store.retract_airspace_shard("SHARD-LATE-WIND", reason="late_wind_record")
+            # Overturned verdict must never be replayed as a valid clearance...
+            self.assertIsNone(store.lookup_receipt("batch-overturned"))
+            # ...while the audit receipt itself is retained.
+            self.assertEqual(store.get_overview().total_receipts, 1)
+
+            # A fresh submission with the same key is evaluated, not replayed.
+            resp, replayed = store.commit_batch_receipt(**{**kwargs, "response_payload": {"verdict": "recleared"}})
+            self.assertFalse(replayed)
+            self.assertEqual(resp["verdict"], "recleared")
+            self.assertEqual(store.get_overview().active_shards, ("SHARD-LATE-WIND",))
+        finally:
+            store.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import threading
 from typing import Any, Mapping, Sequence
 
 from canopy_wing_sel.chute_fold.service import fold_microbatch_sequence
@@ -12,6 +13,7 @@ from canopy_wing_sel.dropzone_feed.contracts import CanopySortieRecord, Dropzone
 from canopy_wing_sel.dropzone_feed.service import ingest_dropzone_batch, parse_sortie_record
 from canopy_wing_sel.gust_fence.contracts import GustEnvelopePolicy
 from canopy_wing_sel.gust_fence.service import evaluate_batch_fence, load_envelope_policy
+from canopy_wing_sel.rigging_store.contracts import OptimisticLockConflict
 from canopy_wing_sel.rigging_store.service import RiggingLedgerStore
 from canopy_wing_sel.wind_rescale.service import fit_wind_profile, rescale_slot_batch
 from canopy_wing_sel.wing_ranker.service import CanopyRankerEngine, load_canopy_catalog
@@ -32,6 +34,12 @@ class DropzoneSelectionPipeline:
         ckpt = self._store.get_latest_checkpoint()
         self._ranker = CanopyRankerEngine(rule_gen=ckpt.rule_gen, catalog=self._catalog)
         self._ranker.load_snapshot(ckpt.rule_gen, ckpt.weights, ckpt.bias, ckpt.step_count)
+        # The in-memory ranker and the persisted rule/checkpoint rows form one
+        # consistency domain: every transition that reads a rule generation and
+        # mutates the ranker (or rolls a checkpoint forward/back) is serialized so
+        # a ranking response can never cite a rule version that was concurrently
+        # superseded mid-flight.
+        self._state_lock = threading.RLock()
 
     @property
     def store(self) -> RiggingLedgerStore:
@@ -46,6 +54,9 @@ class DropzoneSelectionPipeline:
 
     def _current_policy(self) -> GustEnvelopePolicy:
         rule = self._store.get_active_rule()
+        return self._policy_from_rule(rule)
+
+    def _policy_from_rule(self, rule: Any) -> GustEnvelopePolicy:
         return GustEnvelopePolicy(
             rule.rule_gen, rule.student_max_gust_kt, rule.licensed_max_gust_kt, rule.pro_swoop_max_gust_kt,
             self._base_policy.anemometer_spike_delta_kt, self._base_policy.severe_shear_kt_per_kft,
@@ -54,37 +65,41 @@ class DropzoneSelectionPipeline:
         )
 
     def health_payload(self) -> dict[str, Any]:
-        rule, ckpt = self._store.get_active_rule(), self._store.get_latest_checkpoint()
+        with self._state_lock:
+            rule, ckpt = self._store.get_active_rule(), self._store.get_latest_checkpoint()
         return {
             "status": "ok", "service": "canopy_wing_sel", "active_rule_gen": rule.rule_gen,
             "rule_lock_version": rule.lock_version, "checkpoint_version": ckpt.lock_version,
         }
 
     def get_rigging_status(self) -> dict[str, Any]:
-        return {
-            "overview": self._store.get_overview().to_dict(),
-            "safety_rules": [r.to_dict() for r in self._store.list_safety_rules()],
-            "ranker_snapshot": self._ranker.snapshot().to_dict(),
-        }
+        with self._state_lock:
+            return {
+                "overview": self._store.get_overview().to_dict(),
+                "safety_rules": [r.to_dict() for r in self._store.list_safety_rules()],
+                "ranker_snapshot": self._ranker.snapshot().to_dict(),
+            }
 
     def upgrade_safety_rule(
         self, rule_gen: str, student_max_gust_kt: float, licensed_max_gust_kt: float,
         pro_swoop_max_gust_kt: float, expected_version: int,
     ) -> dict[str, Any]:
-        updated = self._store.register_or_upgrade_rule(
-            rule_gen, student_max_gust_kt, licensed_max_gust_kt, pro_swoop_max_gust_kt, expected_version,
-        )
-        audit = self._ranker.switch_rule_generation(updated.rule_gen)
-        ckpt, snap = self._store.get_latest_checkpoint(), self._ranker.snapshot()
-        saved = self._store.save_checkpoint(
-            snap.rule_gen, snap.weights, snap.bias, snap.step_count, ckpt.lock_version, f"rule_upgrade:{updated.rule_gen}"
-        )
+        with self._state_lock:
+            updated = self._store.register_or_upgrade_rule(
+                rule_gen, student_max_gust_kt, licensed_max_gust_kt, pro_swoop_max_gust_kt, expected_version,
+            )
+            audit = self._ranker.switch_rule_generation(updated.rule_gen)
+            ckpt, snap = self._store.get_latest_checkpoint(), self._ranker.snapshot()
+            saved = self._store.save_checkpoint(
+                snap.rule_gen, snap.weights, snap.bias, snap.step_count, ckpt.lock_version, f"rule_upgrade:{updated.rule_gen}"
+            )
         return {"active_rule": updated.to_dict(), "gradient_reset_audit": audit.to_dict(), "checkpoint": saved.to_dict()}
 
     def retract_shard(self, shard_id: str, reason: str = "late_retraction") -> dict[str, Any]:
-        result = self._store.retract_airspace_shard(shard_id, reason=reason)
-        latest = self._store.get_latest_checkpoint()
-        self._ranker.load_snapshot(latest.rule_gen, latest.weights, latest.bias, latest.step_count)
+        with self._state_lock:
+            result = self._store.retract_airspace_shard(shard_id, reason=reason)
+            latest = self._store.get_latest_checkpoint()
+            self._ranker.load_snapshot(latest.rule_gen, latest.weights, latest.bias, latest.step_count)
         return {"retraction": result.to_dict(), "active_checkpoint": latest.to_dict()}
 
     def rank_batch(
@@ -93,9 +108,27 @@ class DropzoneSelectionPipeline:
         rule_gen: str | None = None, microbatch_size: int = 8, apply_training_step: bool = False,
     ) -> dict[str, Any]:
         """Process a dropzone canopy batch idempotently through all runtime subpackages."""
+        with self._state_lock:
+            return self._rank_batch_locked(
+                records, batch_id, window_start_sec, window_end_sec, rule_gen, microbatch_size, apply_training_step,
+            )
+
+    def _rank_batch_locked(
+        self, records: Sequence[Mapping[str, Any] | CanopySortieRecord], batch_id: str,
+        window_start_sec: int | None, window_end_sec: int | None,
+        rule_gen: str | None, microbatch_size: int, apply_training_step: bool,
+    ) -> dict[str, Any]:
         parsed = [parse_sortie_record(item) for item in records]
         policy = self._current_policy()
         target_gen = rule_gen or policy.rule_gen
+        if target_gen != policy.rule_gen:
+            # A caller may pin the rule generation it observed when it started the
+            # release evaluation. Once the ledger has advanced, evaluate under the
+            # currently effective rule or fail loudly -- never score a new batch
+            # with one rule version and stamp/receipt it as another.
+            raise OptimisticLockConflict(
+                f"Safety rule generation '{target_gen}' is no longer active; current is '{policy.rule_gen}'"
+            )
         digest = _compute_batch_digest({
             "batch_id": batch_id, "rule_gen": target_gen, "ws": window_start_sec, "we": window_end_sec,
             "mb": microbatch_size, "train": apply_training_step,

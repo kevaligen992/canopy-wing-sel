@@ -91,5 +91,15 @@ class TestGustFence(unittest.TestCase):
         self.assertEqual(policy.max_gust_for_tier("PRO_SWOOP"), 28.0)
 
 
+    def test_unmeasured_gust_never_released(self) -> None:
+        for sentinel in (-999.0, -9999.0, 99999.0, float("nan")):
+            vec = _vectors_from([_rec("NO-GUST", wind=6.0, gust=sentinel, shear=4.0)])[0]
+            self.assertFalse(vec.valid_mask[1], f"sentinel {sentinel} should mask gust channel")
+            dec = evaluate_vector_fence(vec, GustEnvelopePolicy())
+            self.assertEqual(dec.clearance, CLEARANCE_HOLD_WIND)
+            self.assertEqual(dec.reason, "gust_not_measured")
+            self.assertLess(dec.effective_weight, 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

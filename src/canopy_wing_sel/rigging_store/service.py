@@ -155,10 +155,22 @@ class RiggingLedgerStore:
             row = self._conn.execute("SELECT * FROM ranker_checkpoints WHERE checkpoint_id = ?", (cur.lastrowid,)).fetchone()
             return self._row_to_checkpoint(row)
 
+    def _receipt_revoked(self, batch_id: str) -> bool:
+        """A receipt is no longer serviceable once any shard it accepted was retracted."""
+        row = self._conn.execute(
+            "SELECT 1 FROM shard_ledger WHERE batch_id = ? AND status = 'RETRACTED' LIMIT 1", (batch_id,)
+        ).fetchone()
+        return row is not None
+
     def lookup_receipt(self, batch_id: str) -> BatchReceiptRecord | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM batch_receipts WHERE batch_id = ?", (batch_id,)).fetchone()
             if row is None:
+                return None
+            if self._receipt_revoked(batch_id):
+                # A late wind record overturned this batch's release verdict. The
+                # receipt stays in the ledger for audit but must never again be
+                # replayed as a valid clearance for canopy selection.
                 return None
             return BatchReceiptRecord(
                 str(row["batch_id"]), str(row["payload_digest"]), str(row["rule_gen"]),
@@ -173,6 +185,16 @@ class RiggingLedgerStore:
         now = int(time.time())
         with self._lock, self._conn:
             existing = self.lookup_receipt(batch_id)
+            if existing is None and self._receipt_revoked(batch_id):
+                # Prior verdict was overturned by a late shard retraction. Re-evaluated
+                # data now supersedes it: retire the stale receipt and reactivate the
+                # batch's ledger rows so the fresh verdict is authoritative.
+                self._conn.execute("DELETE FROM batch_receipts WHERE batch_id = ?", (batch_id,))
+                self._conn.execute(
+                    "UPDATE shard_ledger SET status='ACTIVE', retract_reason='', updated_at=? "
+                    "WHERE batch_id = ? AND status='RETRACTED'",
+                    (now, batch_id),
+                )
             if existing is not None:
                 if existing.payload_digest != payload_digest:
                     raise OptimisticLockConflict(f"Idempotency key '{batch_id}' reused with mismatched digest")

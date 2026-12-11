@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import unittest
 
-from canopy_wing_sel.chute_fold.service import fold_vector_shard
+from canopy_wing_sel.chute_fold.service import fold_microbatch_sequence, fold_vector_shard
 from canopy_wing_sel.dropzone_feed.contracts import CanopySortieRecord, DropzoneWindowSpec
 from canopy_wing_sel.dropzone_feed.service import ingest_dropzone_batch
-from canopy_wing_sel.gust_fence.contracts import GustEnvelopePolicy
+from canopy_wing_sel.gust_fence.contracts import CLEARANCE_HOLD_WIND, GustEnvelopePolicy
 from canopy_wing_sel.gust_fence.service import evaluate_batch_fence
 from canopy_wing_sel.wind_rescale.service import fit_wind_profile, rescale_slot_batch
 from canopy_wing_sel.wing_ranker.contracts import RankerHyperParams, RuleGenerationMismatchError
@@ -140,6 +140,34 @@ class TestWingRanker(unittest.TestCase):
         self.assertIn("NAV-260", catalog)
         self.assertIn("VLX-096", catalog)
         self.assertAlmostEqual(catalog["VLX-096"].area_sqft, 96.0)
+
+
+    def test_hold_wind_sorties_do_not_propel_canopy_to_top(self) -> None:
+        win = DropzoneWindowSpec(1000, 2000)
+        records = [
+            CanopySortieRecord(
+                f"HELD-{i}", "DZ-MAIN", "SHARD-1", i, 1100 + i, "NAV-260", "STUDENT", 10,
+                190.0, 260.0, 2.05, 10.0, 17.0 + i, 4.0,
+            )
+            for i in range(5)
+        ]
+        records.append(
+            CanopySortieRecord(
+                "CLEAN-1", "DZ-MAIN", "SHARD-1", 9, 1150, "KAT-120", "LICENSE_D", 460,
+                205.0, 120.0, 2.66, 8.0, 11.0, 5.0,
+            )
+        )
+        plan = ingest_dropzone_batch(records, win, microbatch_size=3)
+        prof = fit_wind_profile(plan.slots, profile_rev="hold-r1")
+        vecs = rescale_slot_batch(plan.slots, prof, expected_rev="hold-r1")
+        decisions, weights, summary = evaluate_batch_fence(vecs, GustEnvelopePolicy())
+        self.assertEqual(summary.hold_wind_count, 5)
+        agg = fold_microbatch_sequence([[v] for v in vecs], sample_weights=weights)
+        ranked = CanopyRankerEngine(rule_gen="dz-safety-2026-r1").rank_candidates(vecs, decisions, aggregate=agg)
+        self.assertEqual(ranked[0].canopy_sku, "KAT-120")
+        held = next(c for c in ranked if c.canopy_sku == "NAV-260")
+        self.assertEqual(held.clearance_status, CLEARANCE_HOLD_WIND)
+        self.assertLess(held.score, ranked[0].score)
 
 
 if __name__ == "__main__":

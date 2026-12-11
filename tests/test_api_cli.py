@@ -210,5 +210,46 @@ class TestApiAndCli(unittest.TestCase):
         self.assertTrue(data["all_passed"])
 
 
+    def test_retract_invalidates_receipt_and_stale_rule_gen_conflicts(self) -> None:
+        payload = {
+            "batch_id": "http-overturn-01",
+            "window_start_sec": BASE_WINDOW_START,
+            "window_end_sec": BASE_WINDOW_END,
+            "records": [
+                {
+                    "sortie_id": "OVT-1", "dropzone_code": "DZ-COAST", "shard_id": "SHARD-OVT-1",
+                    "slot_seq": 1, "timestamp_sec": BASE_WINDOW_START + 15,
+                    "canopy_sku": "SAB-150", "jumper_tier": "LICENSE_B", "jump_count": 230,
+                    "exit_weight_lb": 198.0, "canopy_area_sqft": 150.0, "aspect_ratio": 2.48,
+                    "surface_wind_kt": 8.0, "surface_gust_kt": 12.0, "aloft_shear_kt": 5.0,
+                }
+            ],
+        }
+        code1, res1 = _http_json(f"{self._base}/dropzone/canopies/rank", method="POST", body=payload)
+        self.assertEqual(code1, 200)
+        self.assertFalse(res1["idempotent_replay"])
+
+        code_r, _ = _http_json(
+            f"{self._base}/dropzone/shards/retract", method="POST",
+            body={"shard_id": "SHARD-OVT-1", "reason": "late_wind_record"},
+        )
+        self.assertEqual(code_r, 200)
+
+        _code2, res2 = _http_json(f"{self._base}/dropzone/canopies/rank", method="POST", body=payload)
+        self.assertFalse(res2["idempotent_replay"], "overturned receipt must not be replayed")
+
+        code_ok, upgraded = _http_json(
+            f"{self._base}/dropzone/rules", method="POST",
+            body={"rule_gen": "dz-safety-2026-r2", "expected_version": 1, "student_max_gust_kt": 12.0},
+        )
+        self.assertEqual(code_ok, 200)
+        self.assertEqual(upgraded["active_rule"]["lock_version"], 2)
+
+        stale = {**payload, "batch_id": "http-stale-rule", "rule_gen": "dz-safety-2026-r1"}
+        code_conflict, err = _http_json(f"{self._base}/dropzone/canopies/rank", method="POST", body=stale)
+        self.assertEqual(code_conflict, 409)
+        self.assertEqual(err["error"], "optimistic_lock_conflict")
+
+
 if __name__ == "__main__":
     unittest.main()
